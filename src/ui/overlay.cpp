@@ -45,6 +45,9 @@ Overlay::Overlay() {
         this, style,
         [this] {
             sessionChanged = true;
+            if (!hasSheet()) {
+                backgroundShown = true;  // so you can see what you changed
+            }
             saveSettings();
             refresh();
         },
@@ -81,22 +84,15 @@ Overlay::Overlay() {
             refresh();
         });
     toolPanel->hide();
-    badge = new ModeBadge(this);
-    toolTag = new ToolTag(this);
-
-    gear = new QPushButton("⚙", this);
-    gear->setFocusPolicy(Qt::NoFocus);
-    gear->setCursor(Qt::ArrowCursor);
-    gear->setStyleSheet("QPushButton { background:#eef0f4; color:#111; border:none;"
-                        " border-radius:14px; font-size:18px; }");
-    gear->resize(28, 28);
-    connect(gear, &QPushButton::clicked, this, [this] {
+    badge = new ModeBadge(this, [this] {
         panel->setVisible(!panel->isVisible());
         refresh();
     });
+    toolTag = new ToolTag(this);
+    toolTag->stackUnder(toolbar);  // the logo slides under the toolbar and panels
 
     bar = new SessionBar(this, [this] { turnPages(-1); }, [this] { turnPages(1); },
-                         [this] { save(); });
+                         [this] { save(); }, [this] { endSession(); });
     bar->hide();
 
     editor = new QLineEdit(this);
@@ -120,6 +116,11 @@ Overlay::Overlay() {
         update();
     });
 
+    // Once panning or zooming stops, draw everything sharply again.
+    settleTimer.setInterval(150);
+    settleTimer.setSingleShot(true);
+    connect(&settleTimer, &QTimer::timeout, this, [this] { update(); });
+
     askUnsaved = [this] {
         auto answer = QMessageBox::Cancel;
         withDialog([&] {
@@ -138,7 +139,7 @@ Overlay::Overlay() {
             QDir().mkpath(QFileInfo(suggestion).path());
             path = QFileDialog::getSaveFileName(
                 nullptr, "Save", suggestion,
-                mode == Mode::Pdf ? "PDF notes (*.inknotes)" : "Whiteboard (*.inkboard)");
+                mode == Mode::Pdf ? "PDF (*.pdf)" : "Whiteboard (*.inkboard)");
         });
         return path;
     };
@@ -150,7 +151,8 @@ Overlay::Overlay() {
 // ---------------------------------------------------------------- geometry
 
 QRectF Overlay::frame() const {
-    if (!isSheetShown()) {
+    // A hidden board, or Default mode with no background: the whole screen.
+    if (sheetHidden || (!hasSheet() && !backgroundShown && !resizing)) {
         return rect();
     }
     return QRectF(framePart.x() * width(), framePart.y() * height(),
@@ -201,6 +203,10 @@ QTransform Overlay::pageTransform(int index) const {
     t.translate(origin.x() + left * zoom, origin.y());
     t.scale(zoom, zoom);
     return t;
+}
+
+QRectF Overlay::pageRect(int index) const {
+    return pageTransform(index).mapRect(QRectF(QPointF(), pdf.size(index)));
 }
 
 History &Overlay::page(int index) {
@@ -256,15 +262,13 @@ QVector<History *> Overlay::surfaces() {
 
 void Overlay::refresh() {
     QRectF f = frame();
-    gear->move(int(f.right()) - gear->width() - 10, int(f.top()) + 10);
+    badge->move(int(f.right()) - badge->width() - 10, int(f.top()) + 10);
     panel->adjustSize();
-    panel->move(qMax(0, gear->x() + gear->width() - panel->width()),
-                gear->y() + gear->height() + 6);
+    panel->move(qMax(0, badge->x() + badge->width() - panel->width()),
+                badge->y() + badge->height() + 6);
     panel->setMode(int(mode), spread);
     panel->adjustSize();
-    gear->setVisible(!resizing);
     badge->setMode(isSheetShown() ? int(mode) : 0);
-    badge->move(gear->x() - badge->width() - 8, gear->y() + 1);
     badge->setVisible(!resizing);
     toolPanel->load(tool, sizes[int(tool)], color, textures[int(tool)]);
     toolPanel->adjustSize();
@@ -278,7 +282,8 @@ void Overlay::refresh() {
         bar->hide();
     } else {
         bool saved = !sessionPath.isEmpty() && !sessionChanged && !hasUnsavedInk();
-        QString name = QFileInfo(mode == Mode::Pdf ? pdfPath : sessionPath).fileName();
+        bool book = mode == Mode::Pdf && !pdf.isBlank();
+        QString name = QFileInfo(book ? pdfPath : sessionPath).fileName();
         if (name.isEmpty()) {
             name = "Untitled";
         }
@@ -306,54 +311,22 @@ void Overlay::refresh() {
 
 void Overlay::paintBackground(QPainter &p, const QRectF &area) {
     if (!isSheetShown()) {
-        // A light tint, or all but invisible. Not fully invisible: macOS may
-        // pass clicks through that. A hidden board or PDF has no tint.
-        bool tint = backgroundShown && !hasSheet();
-        p.fillRect(area, QColor(30, 41, 59, tint ? 90 : 3));
+        // All but invisible. Not fully: macOS may pass clicks through that.
+        p.fillRect(rect(), QColor(30, 41, 59, 3));
+        if (hasSheet() || !backgroundShown) {
+            return;
+        }
+    }
+    qreal opacity = style.opacity / 100.0;
+    if (isSheetShown() && mode == Mode::Pdf) {
+        p.fillRect(area, QColor(17, 17, 17, qRound(235 * opacity)));  // around pages
         return;
     }
     QColor base = themeColor(style.theme);
-    base.setAlphaF(style.opacity / 100.0);
-    if (mode == Mode::Pdf) {
-        base = QColor(17, 17, 17, 235);  // dark surround for pages
-    }
+    base.setAlphaF(opacity);
     p.fillRect(area, base);
-    if (mode == Mode::Pdf || style.pattern == 0) {
-        return;
-    }
-    View view = boardView;
-    qreal step = style.spacing * view.zoom;
-    if (step < 6) {
-        return;
-    }
-    QColor mark = style.theme >= 3 ? QColor(255, 255, 255, 45) : QColor(0, 0, 0, 40);
-    qreal startX = area.left() + std::fmod(view.offset.x(), step);
-    qreal startY = area.top() + std::fmod(view.offset.y(), step);
-
-    p.save();
-    p.setClipRect(area);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.setPen(QPen(mark, 1));
-    if (style.pattern == 2 || style.pattern == 3) {  // lines, grid
-        for (qreal y = startY; y < area.bottom(); y += step) {
-            p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y));
-        }
-        for (qreal x = startX; style.pattern == 3 && x < area.right(); x += step) {
-            p.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()));
-        }
-    } else {  // dots, polka (bigger dots, every other row shifted)
-        qreal radius = style.pattern == 4 ? 4 : 1.5;
-        p.setPen(Qt::NoPen);
-        p.setBrush(mark);
-        int row = 0;
-        for (qreal y = startY; y < area.bottom(); y += step, ++row) {
-            qreal shift = style.pattern == 4 && row % 2 ? step / 2 : 0;
-            for (qreal x = startX + shift; x < area.right(); x += step) {
-                p.drawEllipse(QPointF(x, y), radius, radius);
-            }
-        }
-    }
-    p.restore();
+    const View &view = isSheetShown() ? boardView : quickView;
+    drawPattern(p, area, view.offset, style.spacing * view.zoom, 1, style);
 }
 
 // Each surface is drawn on its own see-through layer, so erasing only
@@ -363,16 +336,30 @@ void Overlay::paintSurface(QPainter &p, const History &history,
                            const QTransform &toScreen, const QRectF &clip) {
     bool active = drawing && target.history == &history;
     bool dragged = (moving || sizing) && selectedHistory == &history;
-    if (!active && !dragged && history.live.isEmpty() && history.baked.tiles.isEmpty()) {
+    if (!active && !dragged && history.isEmpty()) {
         return;
     }
     Cached &saved = cache[&history];
     quint64 hidden = dragged ? selected.id : 0;
     qreal ratio = devicePixelRatioF();
 
-    if (saved.image.isNull() || saved.revision != history.revision ||
-        saved.hidden != hidden || saved.toScreen != toScreen || saved.clip != clip) {
-        saved = {history.revision, hidden, toScreen, clip,
+    // While the view is moving, stretch the last picture instead of redrawing
+    // every stroke. It is briefly soft, then settleTimer redraws it.
+    if (settleTimer.isActive() && !saved.image.isNull() && saved.toScreen != toScreen &&
+        saved.revision == history.revision && saved.hidden == hidden && saved.clip == clip) {
+        p.save();
+        p.setClipRect(clip, Qt::IntersectClip);
+        p.setTransform(saved.toScreen.inverted() * toScreen, true);
+        p.drawImage(clip.topLeft(), saved.image);
+        p.restore();
+        return;
+    }
+
+    bool startAgain = saved.image.isNull() || saved.rewritten != history.rewritten ||
+                      saved.hidden != hidden || saved.toScreen != toScreen ||
+                      saved.clip != clip;
+    if (startAgain) {
+        saved = {history.revision, history.rewritten, 0, hidden, toScreen, clip,
                  QImage((clip.size() * ratio).toSize(),
                         QImage::Format_ARGB32_Premultiplied)};
         if (saved.image.isNull()) {
@@ -380,16 +367,28 @@ void Overlay::paintSurface(QPainter &p, const History &history,
         }
         saved.image.setDevicePixelRatio(ratio);
         saved.image.fill(Qt::transparent);
+    }
+    if (startAgain || saved.revision != history.revision) {
         QPainter q(&saved.image);
         q.setRenderHint(QPainter::SmoothPixmapTransform);
         q.translate(-clip.topLeft());
         q.setTransform(toScreen, true);
-        history.baked.draw(q, toScreen.inverted().mapRect(clip));
-        for (const Action &action : history.live) {
-            if (action.id != hidden) {
+        QRectF visible = toScreen.inverted().mapRect(clip);
+        if (startAgain) {
+            history.baked.draw(q, visible);
+        }
+        // Old actions first, then live ones, skipping those already drawn.
+        int total = history.old.size() + history.live.size();
+        for (int i = saved.drawn; i < total; ++i) {
+            const Action &action = i < history.old.size()
+                                       ? history.old[i]
+                                       : history.live[i - history.old.size()];
+            if (action.id != hidden && actionBounds(action).intersects(visible)) {
                 drawAction(q, action);
             }
         }
+        saved.drawn = total;
+        saved.revision = history.revision;
     }
 
     auto drawOnTop = [&](QPainter &q) {
@@ -422,8 +421,19 @@ void Overlay::paintSurface(QPainter &p, const History &history,
 
 void Overlay::paintPages(QPainter &p) {
     for (int i : visiblePages()) {
-        QRectF r = pageTransform(i).mapRect(QRectF(QPointF(), pdf.size(i)));
-        p.drawImage(r, pdf.image(i, int(r.width() * devicePixelRatioF())));
+        QRectF r = pageRect(i);
+        p.save();
+        p.setOpacity(style.opacity / 100.0);  // see what is behind
+        if (pdf.isBlank()) {
+            qreal unit = pageTransform(i).m11();
+            p.fillRect(r, themeColor(style.theme));
+            drawPattern(p, r, {}, style.spacing * unit, unit, style);
+            p.setPen(QColor(128, 128, 128));  // the fold between the pages
+            p.drawRect(r);
+        } else {
+            p.drawImage(r, pdf.image(i, int(r.width() * devicePixelRatioF())));
+        }
+        p.restore();
     }
 }
 
@@ -440,7 +450,10 @@ void Overlay::paintEvent(QPaintEvent *) {
         p.setClipRect(f);
         paintPages(p);
         for (int i : visiblePages()) {
+            p.save();
+            p.setClipRect(pageRect(i), Qt::IntersectClip);  // as it will be saved
             paintSurface(p, page(i), pageTransform(i), f);
+            p.restore();
         }
         p.restore();
     }
@@ -513,6 +526,7 @@ void Overlay::wheelEvent(QWheelEvent *event) {
     } else {  // two-finger drag
         viewAt(event->position()).offset += delta;
         sessionChanged = true;
+        settleTimer.start();
         refresh();
     }
 }
@@ -528,6 +542,7 @@ void Overlay::zoomBy(qreal factor, QPointF around) {
     view.offset = (view.offset - (around - origin)) * real + (around - origin);
     view.zoom = zoom;
     sessionChanged = true;
+    settleTimer.start();
     deselect();
     refresh();
 }
@@ -548,8 +563,10 @@ void Overlay::fitAll() {
     History &history = board ? boardInk : quickInk;
     View &view = board ? boardView : quickView;
     QRectF all = history.baked.bounds();
-    for (const Action &action : history.live) {
-        all |= actionBounds(action);
+    for (const auto *actions : {&history.old, &history.live}) {
+        for (const Action &action : *actions) {
+            all |= actionBounds(action);
+        }
     }
     view = View();
     if (!all.isEmpty()) {
@@ -563,6 +580,7 @@ void Overlay::fitAll() {
 
 void Overlay::press(QPointF position, qreal pressure, Qt::KeyboardModifiers modifiers) {
     cursorPos = lastPos = position;
+    settleTimer.stop();  // you are drawing again: show the real picture
     moveTag(position);
     setFocus();
     if (resizing) {
@@ -620,8 +638,10 @@ void Overlay::press(QPointF position, qreal pressure, Qt::KeyboardModifiers modi
         current.straight = modifiers & Qt::ShiftModifier;
         if (use == Tool::Stamp) {
             int number = 1;
-            for (const Action &a : target.history->live) {
-                number += a.tool == Tool::Stamp;
+            for (const auto *actions : {&target.history->old, &target.history->live}) {
+                for (const Action &a : *actions) {
+                    number += a.tool == Tool::Stamp;
+                }
             }
             current.text = QString::number(number);
             qreal radius = 12 + current.size;
@@ -653,6 +673,7 @@ void Overlay::drag(QPointF position, qreal pressure, Qt::KeyboardModifiers modif
         viewAt(position).offset += position - lastPos;
         lastPos = position;
         sessionChanged = true;
+        settleTimer.start();
         refresh();
         return;
     }
@@ -851,7 +872,9 @@ void Overlay::nextWidth(int step) {
 
 // White ink on a white page would be invisible, and black on a black board.
 void Overlay::useVisibleColor() {
-    bool light = mode == Mode::Pdf || (style.theme <= 2 && style.opacity > 40);
+    // An opened PDF is white paper; a notebook or board has the chosen theme.
+    bool light = mode == Mode::Pdf ? !pdf.isBlank() || style.theme <= 2
+                                   : style.theme <= 2 && style.opacity > 40;
     if (light && color == 0) color = 2;
     if (!light && color == 1) color = 0;
     updateCursor();

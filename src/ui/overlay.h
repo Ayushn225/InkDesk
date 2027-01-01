@@ -47,6 +47,7 @@ public:
     // Sessions. Nothing is written to disk until you choose Save.
     void chooseMode(Mode next);
     void newBoard();
+    void newNotebook();  // blank PDF pages
     void openSession();
     bool openPath(const QString &path);
     void save();  // asks where
@@ -99,6 +100,8 @@ private:
     // The finished ink of one surface, kept so it is not redrawn every frame.
     struct Cached {
         quint64 revision = 0;
+        quint64 rewritten = 0;
+        int drawn = 0;       // how many old and live actions are in the picture
         quint64 hidden = 0;  // the object being dragged is left out
         QTransform toScreen;
         QRectF clip;
@@ -159,6 +162,7 @@ private:
     QVector<Fading> fading;
     QElapsedTimer clock;
     QTimer fadeTimer;
+    QTimer settleTimer;  // running while you pan or zoom
 
     // Frame and panels
     QRectF framePart{0, 0, 1, 1};  // as a share of the window
@@ -174,7 +178,6 @@ private:
     ToolPanel *toolPanel;
     ModeBadge *badge;
     ToolTag *toolTag;
-    QPushButton *gear;
     SessionBar *bar;
     QLineEdit *editor;
     Target textTarget;
@@ -192,6 +195,9 @@ private:
     Target targetAt(QPointF screen);
     QVector<int> visiblePages() const;
     QTransform pageTransform(int page) const;
+    QRectF pageRect(int page) const;  // where the page is on screen
+    bool exportPdf(const QString &path);
+    void forgetSessionUndo();
     History &page(int index);
     QVector<History *> surfaces();
 

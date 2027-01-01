@@ -2,6 +2,7 @@
 
 #include "icons.h"
 
+#include <QLabel>
 #include <QLinearGradient>
 #include <QMouseEvent>
 #include <QWidget>
@@ -25,6 +26,14 @@ public:
             std::function<State()> state)
         : QWidget(parent), clicked(onClick), current(state) {
         setCursor(Qt::ArrowCursor);
+        setMouseTracking(true);  // to know which button you are over
+        // Our own name tag: a system tooltip would open behind the overlay.
+        hint = new QLabel(parent);
+        hint->setObjectName("hint");
+        hint->setAttribute(Qt::WA_TransparentForMouseEvents);
+        hint->setStyleSheet("background:#2b3142; color:white; border-radius:6px;"
+                            " padding:3px 8px;");
+        hint->hide();
         relayout();
     }
 
@@ -79,6 +88,11 @@ protected:
                 continue;
             }
             QRect r = buttonRect(button);
+            if (i == hovered && button != ToolButton::Pointer) {
+                p.setPen(Qt::NoPen);
+                p.setBrush(QColor(203, 213, 225));
+                p.drawRoundedRect(r.adjusted(2, 2, -2, -2), 8, 8);
+            }
             if (isActive(button, s.active)) {
                 p.setPen(QPen(ink, 2));
                 p.setBrush(QColor(220, 252, 231));
@@ -109,7 +123,18 @@ protected:
         dragging = true;
     }
 
+    void leaveEvent(QEvent *) override { hover(-1); }
+    void hideEvent(QHideEvent *) override { hover(-1); }
+
     void mouseMoveEvent(QMouseEvent *event) override {
+        int over = -1;
+        for (int i = 0; i < int(ToolButton::Count); ++i) {
+            if (!isFoldedAway(ToolButton(i)) &&
+                buttonRect(ToolButton(i)).contains(event->position().toPoint())) {
+                over = i;
+            }
+        }
+        hover(dragging ? -1 : over);
         if (dragging) {
             QPoint target = pos() + event->position().toPoint() - pressedAt;
             QRect area = parentWidget()->rect();
@@ -130,6 +155,32 @@ private:
     bool collapsed = false;
     bool dragging = false;
     QPoint pressedAt;
+    int hovered = -1;  // the button under the pointer
+    QLabel *hint;
+
+    // Lights up a button and shows its name beside it. -1 means none.
+    void hover(int button) {
+        if (button == hovered) {
+            return;
+        }
+        hovered = button;
+        update();
+        if (button < 0) {
+            hint->hide();
+            return;
+        }
+        static const char *names[] = {"Pointer (click through)", "Brush and pens (P)",
+                                      "Shapes (2)", "Text (T)", "Highlighter (H)",
+                                      "Laser (L)", "Eraser (E)", "Colour (7)",
+                                      "Size and style", "Clear all", "Fold toolbar"};
+        hint->setText(names[button]);
+        hint->adjustSize();
+        QRect r = buttonRect(ToolButton(button)).translated(pos());
+        hint->move(vertical ? QPoint(r.right() + 16, r.center().y() - hint->height() / 2)
+                            : QPoint(r.center().x() - hint->width() / 2, r.bottom() + 14));
+        hint->raise();
+        hint->show();
+    }
 
     bool isFoldedAway(ToolButton button) const {
         return collapsed && button != ToolButton::Pointer && button != ToolButton::Collapse;
@@ -184,12 +235,13 @@ private:
             p.drawLine(10, 12, 30, 12);
             p.drawLine(10, 19, 30, 19);
             break;
-        case ToolButton::Clear:  // broom
+        case ToolButton::Clear:  // rubbish bin
             p.setPen(QPen(ink, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            p.drawLine(20, 6, 20, 19);
-            p.drawPolygon(QPolygonF({{14, 19}, {26, 19}, {31, 33}, {9, 33}}));
-            p.drawLine(17, 25, 15, 33);
-            p.drawLine(23, 25, 25, 33);
+            p.drawLine(9, 12, 31, 12);
+            p.drawPolyline(QPolygonF({{16, 12}, {16, 8}, {24, 8}, {24, 12}}));
+            p.drawPolyline(QPolygonF({{12, 12}, {14, 33}, {26, 33}, {28, 12}}));
+            p.drawLine(17, 18, 18, 27);
+            p.drawLine(23, 18, 22, 27);
             break;
         case ToolButton::Collapse:
             p.setPen(QPen(ink, 2.5, Qt::SolidLine, Qt::RoundCap));

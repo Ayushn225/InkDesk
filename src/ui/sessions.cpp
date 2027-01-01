@@ -10,6 +10,8 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QMessageBox>
+#include <QPdfWriter>
+#include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
 
@@ -142,15 +144,22 @@ bool Overlay::mayClose() {
 }
 
 QString Overlay::savePathSuggestion() const {
-    if (!sessionPath.isEmpty()) {
+    if (!sessionPath.isEmpty() && !sessionPath.endsWith(".inknotes")) {
         return sessionPath;
     }
-    if (mode == Mode::Pdf) {  // next to the PDF, with the same name
-        QFileInfo info(pdfPath);
-        return info.path() + "/" + info.completeBaseName() + ".inknotes";
+    QString now = QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss");
+    if (mode == Mode::Board) {
+        return settings.folder + "/board-" + now + ".inkboard";
     }
-    return settings.folder + "/board-" +
-           QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss") + ".inkboard";
+    if (pdf.isBlank()) {
+        return settings.folder + "/notes-" + now + ".pdf";
+    }
+    QFileInfo info(pdfPath);  // beside the PDF, so the original is kept
+    QString name = info.completeBaseName();
+    if (!name.endsWith("-notes")) {
+        name += "-notes";
+    }
+    return info.path() + "/" + name + ".pdf";
 }
 
 void Overlay::save() {
@@ -167,10 +176,13 @@ void Overlay::save() {
 void Overlay::chooseMode(Mode next) {
     if (next == Mode::Quick) {
         endSession();
+        if (!hasSheet()) {
+            backgroundShown = true;
+        }
     } else if (next == Mode::Board && mode != Mode::Board) {
         newBoard();
     } else if (next == Mode::Pdf && mode != Mode::Pdf) {
-        openSession();
+        newNotebook();
     } else if (sheetHidden) {
         toggleSheet();
     }
@@ -196,6 +208,32 @@ void Overlay::newBoard() {
     refresh();
 }
 
+void Overlay::newNotebook() {
+    endSession();
+    if (hasSheet()) {
+        return;  // you chose to keep the old one
+    }
+    pdf.openBlank();  // only in memory until you choose Save
+    mode = Mode::Pdf;
+    sessionPath.clear();
+    pdfPath.clear();
+    pageInk.clear();
+    pdfView = View();
+    firstPage = 0;
+    spread = true;
+    if (style.pattern == 0) {
+        style.pattern = 2;  // ruled lines
+        panel->load(style);
+    }
+    fitFrameToSpread();
+    useVisibleColor();
+    sessionChanged = false;
+    if (!isHere()) {
+        toggleOverlay();
+    }
+    refresh();
+}
+
 void Overlay::openSession() {
     QString path;
     withDialog([&] {
@@ -205,11 +243,6 @@ void Overlay::openSession() {
     if (!path.isEmpty() && openPath(path) && !isHere()) {
         toggleOverlay();
     }
-}
-
-static QString notesPath(const QString &pdfPath) {
-    QFileInfo info(pdfPath);
-    return info.path() + "/" + info.completeBaseName() + ".inknotes";
 }
 
 bool Overlay::openPath(const QString &path) {
@@ -224,8 +257,8 @@ bool Overlay::openPath(const QString &path) {
     bool ok = false;
     stayed = false;
     if (path.endsWith(".pdf", Qt::CaseInsensitive)) {
-        ok = loadPdf(path, notesPath(path));
-    } else if (path.endsWith(".inknotes")) {  // the notes remember their PDF
+        ok = loadPdf(path, {});
+    } else if (path.endsWith(".inknotes")) {  // notes from older versions
         zip::Entries entries;
         QJsonObject manifest;
         if (zip::read(path, entries) && boardfile::getManifest(entries, manifest)) {
@@ -302,7 +335,7 @@ bool Overlay::loadPdf(const QString &path, const QString &notes) {
     }
     zip::Entries entries;
     QJsonObject manifest;
-    bool hasNotes = QFileInfo::exists(notes);
+    bool hasNotes = !notes.isEmpty() && QFileInfo::exists(notes);
     if (hasNotes && (!zip::read(notes, entries) ||
                      !boardfile::getManifest(entries, manifest))) {
         return false;  // do not open, or saving would overwrite the notes
@@ -343,15 +376,95 @@ bool Overlay::loadPdf(const QString &path, const QString &notes) {
     return true;
 }
 
+// Each page becomes one solid picture: paper, then ink. Any PDF app can show it.
+bool Overlay::exportPdf(const QString &path) {
+    int pages = pdf.count();
+    if (pdf.isBlank()) {  // stop after the last page with something on it
+        pages = 2;
+        for (const auto &entry : pageInk) {
+            if (!entry.second.isEmpty()) {
+                pages = qMax(pages, (entry.first / 2 + 1) * 2);
+            }
+        }
+    }
+    const qreal scale = pdf.isBlank() ? 3 : 2;  // pixels per point
+
+    QSaveFile file(path);  // the old file is replaced only if all goes well
+    if (!file.open(QIODevice::WriteOnly)) {
+        return false;
+    }
+    {
+        QPdfWriter writer(&file);
+        writer.setResolution(int(72 * scale));
+        writer.setPageMargins(QMarginsF());
+        QPainter out;
+        for (int i = 0; i < pages; ++i) {
+            QSizeF points = pdf.size(i);
+            writer.setPageSize(QPageSize(points, QPageSize::Point, {},
+                                         QPageSize::ExactMatch));
+            if (i == 0 ? !out.begin(&writer) : !writer.newPage()) {
+                return false;
+            }
+            QSize pixels = (points * scale).toSize();
+
+            QImage sheet(pixels, QImage::Format_RGB32);
+            sheet.fill(pdf.isBlank() ? themeColor(style.theme) : QColor(Qt::white));
+            QPainter paper(&sheet);
+            if (pdf.isBlank()) {
+                drawPattern(paper, sheet.rect(), {}, style.spacing * scale, scale, style);
+            } else {
+                paper.drawImage(0, 0, pdf.image(i, pixels.width()));
+            }
+            auto found = pageInk.find(i);
+            if (found != pageInk.end()) {
+                // Ink on its own layer, so the eraser does not rub out the paper.
+                QImage ink(pixels, QImage::Format_ARGB32_Premultiplied);
+                ink.fill(Qt::transparent);
+                QPainter pen(&ink);
+                pen.scale(scale, scale);
+                found->second.baked.draw(pen, QRectF(QPointF(), points));
+                for (const Action &action : found->second.old) {
+                    drawAction(pen, action);
+                }
+                for (const Action &action : found->second.live) {
+                    drawAction(pen, action);
+                }
+                pen.end();
+                paper.drawImage(0, 0, ink);
+            }
+            paper.end();
+            out.setRenderHint(QPainter::LosslessImageRendering);
+            out.drawImage(0, 0, sheet);
+        }
+        out.end();
+    }
+    return file.commit();
+}
+
 bool Overlay::saveTo(const QString &path) {
     if (!hasSheet()) {
         return false;
     }
-    QString suffix = mode == Mode::Pdf ? ".inknotes" : ".inkboard";
-    QString file = path.endsWith(suffix) ? path : path + suffix;
-    zip::Entries entries;
-    QJsonObject manifest{{"frame", rectToJson(framePart)}};
-    if (mode == Mode::Board) {
+    QString suffix = mode == Mode::Pdf ? ".pdf" : ".inkboard";
+    QString file = path.endsWith(suffix, Qt::CaseInsensitive) ? path : path + suffix;
+    if (mode == Mode::Pdf) {
+        if (!exportPdf(file)) {
+            return false;
+        }
+        // Saved over the PDF that is open: the ink is part of its pages now,
+        // so read it again and drop our copy of the strokes.
+        if (!pdf.isBlank() && QFileInfo(file) == QFileInfo(pdfPath)) {
+            deselect();
+            editor->hide();
+            textTarget = {};
+            forgetSessionUndo();
+            pageInk.clear();
+            cache.clear();
+            pdf.open(file);
+        }
+    } else {
+        zip::Entries entries;
+        QJsonObject manifest{{"frame", rectToJson(framePart)}};
         manifest["zoom"] = boardView.zoom;
         manifest["x"] = boardView.offset.x();
         manifest["y"] = boardView.offset.y();
@@ -360,25 +473,10 @@ bool Overlay::saveTo(const QString &path) {
         manifest["spacing"] = style.spacing;
         manifest["pattern"] = style.pattern;
         boardfile::putTiles(entries, "layers/0/", boardInk.flattened());
-    } else {
-        QJsonArray pages;
-        for (const auto &entry : pageInk) {
-            TileMap tiles = entry.second.flattened();
-            if (!tiles.tiles.isEmpty()) {
-                pages.append(entry.first);
-                boardfile::putTiles(entries, QString("pages/%1/layers/0/").arg(entry.first), tiles);
-            }
+        boardfile::putManifest(entries, manifest);
+        if (!zip::write(file, entries)) {
+            return false;
         }
-        manifest["pages"] = pages;
-        manifest["pdf"] = pdfPath;
-        manifest["fingerprint"] = PdfPages::fingerprint(pdfPath);
-        manifest["page"] = firstPage;
-        manifest["spread"] = spread;
-        manifest["zoom"] = pdfView.zoom;
-    }
-    boardfile::putManifest(entries, manifest);
-    if (!zip::write(file, entries)) {
-        return false;
     }
     sessionPath = file;
     addRecent(file);
@@ -391,11 +489,8 @@ bool Overlay::saveTo(const QString &path) {
     return true;
 }
 
-// Forgets the session's surfaces. Quick ink and its undo steps stay.
-void Overlay::leaveSession() {
-    deselect();
-    drawing = false;
-    editor->hide();
+// Removes the undo steps of the board or pages. Quick ink keeps its own.
+void Overlay::forgetSessionUndo() {
     for (auto *order : {&undoOrder, &redoOrder}) {
         for (int i = order->size() - 1; i >= 0; --i) {
             (*order)[i].removeIf([this](History *h) { return h != &quickInk; });
@@ -404,6 +499,14 @@ void Overlay::leaveSession() {
             }
         }
     }
+}
+
+// Forgets the session's surfaces. Quick ink and its undo steps stay.
+void Overlay::leaveSession() {
+    deselect();
+    drawing = false;
+    editor->hide();
+    forgetSessionUndo();
     mode = Mode::Quick;
     sheetHidden = false;
     sessionPath.clear();
@@ -429,8 +532,12 @@ void Overlay::turnPages(int direction) {
     }
     int step = spread ? 2 : 1;
     int next = firstPage + direction * step;
-    if (next < 0 || next >= pdf.count()) {
+    // Turning past the end of a notebook gives you two more pages.
+    if (next < 0 || (next >= pdf.count() && !pdf.isBlank())) {
         return;
+    }
+    if (next >= pdf.count()) {
+        pdf.addSpread();
     }
     release();
     deselect();
@@ -442,7 +549,7 @@ void Overlay::turnPages(int direction) {
     refresh();
     // Draw the neighbouring pages in advance, after this turn has appeared.
     QTimer::singleShot(50, this, [this, step] {
-        if (mode != Mode::Pdf) {
+        if (mode != Mode::Pdf || pdf.isBlank()) {
             return;
         }
         for (int i = firstPage - step; i < firstPage + 2 * step; ++i) {

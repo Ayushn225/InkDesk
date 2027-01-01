@@ -51,6 +51,42 @@ inline QColor themeColor(int theme) {
     return QColor(colors[qBound(0, theme, 4)]);
 }
 
+// Dots, lines or grid inside "area". "unit" is the size of one screen point.
+inline void drawPattern(QPainter &p, const QRectF &area, QPointF offset, qreal step,
+                        qreal unit, const BoardStyle &style) {
+    if (style.pattern == 0 || step < 6) {
+        return;
+    }
+    QColor mark = style.theme >= 3 ? QColor(255, 255, 255, 45) : QColor(0, 0, 0, 40);
+    qreal startX = area.left() + std::fmod(offset.x(), step);
+    qreal startY = area.top() + std::fmod(offset.y(), step);
+
+    p.save();
+    p.setClipRect(area, Qt::IntersectClip);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(mark, unit));
+    if (style.pattern == 2 || style.pattern == 3) {  // lines, grid
+        for (qreal y = startY; y < area.bottom(); y += step) {
+            p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y));
+        }
+        for (qreal x = startX; style.pattern == 3 && x < area.right(); x += step) {
+            p.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()));
+        }
+    } else {  // dots, polka (bigger dots, every other row shifted)
+        qreal radius = (style.pattern == 4 ? 4 : 1.5) * unit;
+        p.setPen(Qt::NoPen);
+        p.setBrush(mark);
+        int row = 0;
+        for (qreal y = startY; y < area.bottom(); y += step, ++row) {
+            qreal shift = style.pattern == 4 && row % 2 ? step / 2 : 0;
+            for (qreal x = startX + shift; x < area.right(); x += step) {
+                p.drawEllipse(QPointF(x, y), radius, radius);
+            }
+        }
+    }
+    p.restore();
+}
+
 // A clickable picture used in the panel. "paint" draws it inside its box.
 class Tile : public QAbstractButton {
 public:
@@ -115,12 +151,13 @@ inline const char *modeName(int mode) {
     return names[qBound(0, mode, 2)];
 }
 
-// The small label that says which mode you are in. Clicks pass through it.
+// Says which mode you are in. Click it to open the settings panel.
 class ModeBadge : public QWidget {
 public:
-    explicit ModeBadge(QWidget *parent) : QWidget(parent) {
-        setAttribute(Qt::WA_TransparentForMouseEvents);
-        resize(104, 26);
+    ModeBadge(QWidget *parent, std::function<void()> onClick)
+        : QWidget(parent), clicked(onClick) {
+        setCursor(Qt::PointingHandCursor);
+        resize(124, 28);
     }
 
     void setMode(int next) {
@@ -141,9 +178,17 @@ protected:
         p.setFont(font);
         p.setPen(QColor(17, 17, 17));
         p.drawText(QRectF(32, 0, width() - 36, height()), Qt::AlignVCenter, modeName(mode));
+        p.drawText(QRectF(0, 0, width() - 10, height()),
+                   Qt::AlignVCenter | Qt::AlignRight, "▾");
+    }
+
+    void mousePressEvent(QMouseEvent *event) override {
+        event->accept();
+        clicked();
     }
 
 private:
+    std::function<void()> clicked;
     int mode = 0;
 };
 
@@ -268,8 +313,6 @@ public:
     void setMode(int mode, bool spread) {
         isSpread = spread;
         modes[mode]->setChecked(true);
-        boardSection->setVisible(mode == 1);
-        resizeButton->setVisible(mode != 0);
         pdfSection->setVisible(mode == 2);
         views[spread ? 1 : 0]->setChecked(true);
     }
@@ -395,7 +438,8 @@ private:
 class SessionBar : public QFrame {
 public:
     SessionBar(QWidget *parent, std::function<void()> previous,
-               std::function<void()> next, std::function<void()> save)
+               std::function<void()> next, std::function<void()> save,
+               std::function<void()> close)
         : QFrame(parent) {
         setStyleSheet("QFrame { background:#2b3142; border-radius:14px; }"
                       "QLabel, QPushButton { color:white; border:none; padding:2px 6px; }");
@@ -415,6 +459,11 @@ public:
         row->addWidget(back);
         row->addWidget(forward);
         row->addWidget(saveButton);
+        auto *closeButton = new QPushButton("✕ Close");
+        closeButton->setObjectName("close");
+        closeButton->setFocusPolicy(Qt::NoFocus);
+        row->addWidget(closeButton);
+        connect(closeButton, &QPushButton::clicked, this, close);
         connect(saveButton, &QPushButton::clicked, this, save);
         connect(back, &QPushButton::clicked, this, previous);
         connect(forward, &QPushButton::clicked, this, next);

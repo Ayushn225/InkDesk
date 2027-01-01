@@ -2,25 +2,32 @@
 
 #include "tiles.h"
 
-// One drawing surface: recent actions stay editable ("live"), older ones are
-// baked into tiles. Undo and redo cover the last "depth" changes.
+// One drawing surface, from bottom to top:
+//  - baked: pixels read from a saved file,
+//  - old:   locked actions. Still shapes, so they stay sharp at any zoom,
+//  - live:  the newest actions, which you can still select and undo.
 class History {
 public:
     int depth = 30;
     TileMap baked;
+    QVector<Action> old;
     QVector<Action> live;
     bool dirty = false;  // changed since the last save
     quint64 revision = newRevision();  // different after every change
+    // Stays the same while new actions are only added on top, so the screen
+    // can draw just those instead of starting again.
+    quint64 rewritten = revision;
 
     void add(const Action &action) {
-        apply({int(live.size()), {}, {action}, false, {}});
-        // Bake the oldest, unless undo still needs it as a separate action.
+        quint64 before = rewritten;
+        apply({int(live.size()), {}, {action}, false, {}, {}});
+        rewritten = before;  // only added on top
+        // Lock the oldest, unless undo still needs to change it.
         while (live.size() > depth && !undoNeeds(live.first().id)) {
-            baked.bake(live.takeFirst());
+            old.append(live.takeFirst());
             for (Step &step : undoSteps) {  // everything moved down one place
                 step.index = qMax(0, step.index - 1);
             }
-            revision = newRevision();
         }
     }
 
@@ -28,22 +35,22 @@ public:
     void replace(const Action &after) {
         int i = indexOf(after.id);
         if (i >= 0) {
-            apply({i, {live[i]}, {after}, false, {}});
+            apply({i, {live[i]}, {after}, false, {}, {}});
         }
     }
 
     void remove(quint64 id) {
         int i = indexOf(id);
         if (i >= 0) {
-            apply({i, {live[i]}, {}, false, {}});
+            apply({i, {live[i]}, {}, false, {}, {}});
         }
     }
 
     bool clear() {
-        if (live.isEmpty() && baked.tiles.isEmpty()) {
+        if (isEmpty()) {
             return false;
         }
-        apply({0, live, {}, true, baked});
+        apply({0, live, {}, true, baked, old});
         return true;
     }
 
@@ -55,10 +62,11 @@ public:
         swapActions(step.index, step.added, step.removed);
         if (step.cleared) {
             baked = step.bakedBefore;
+            old = step.oldBefore;
         }
         redoSteps.append(step);
         dirty = true;
-        revision = newRevision();
+        revision = rewritten = newRevision();
         return true;
     }
 
@@ -70,10 +78,11 @@ public:
         swapActions(step.index, step.removed, step.added);
         if (step.cleared) {
             baked = TileMap();
+            old.clear();
         }
         undoSteps.append(step);
         dirty = true;
-        revision = newRevision();
+        revision = rewritten = newRevision();
         return true;
     }
 
@@ -86,9 +95,16 @@ public:
         return -1;
     }
 
+    bool isEmpty() const {
+        return baked.tiles.isEmpty() && old.isEmpty() && live.isEmpty();
+    }
+
     // Everything as pixels, without changing what can be undone. For saving.
     TileMap flattened() const {
         TileMap all = baked;
+        for (const Action &action : old) {
+            all.bake(action);
+        }
         for (const Action &action : live) {
             all.bake(action);
         }
@@ -102,6 +118,7 @@ private:
         QVector<Action> added;
         bool cleared;
         TileMap bakedBefore;
+        QVector<Action> oldBefore;
     };
     QVector<Step> undoSteps, redoSteps;
 
@@ -109,6 +126,7 @@ private:
         swapActions(step.index, step.removed, step.added);
         if (step.cleared) {
             baked = TileMap();
+            old.clear();
         }
         undoSteps.append(step);
         redoSteps.clear();
@@ -116,7 +134,7 @@ private:
             undoSteps.removeFirst();
         }
         dirty = true;
-        revision = newRevision();
+        revision = rewritten = newRevision();
     }
 
     // True if some undo step would take this action out or put it back

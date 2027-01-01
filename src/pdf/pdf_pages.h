@@ -8,20 +8,33 @@
 #include <QPdfDocument>
 
 // A PDF opened for reading, with a small cache of drawn pages.
+// It can also stand for a new notebook: blank A4 pages and no file.
 class PdfPages {
 public:
     bool open(const QString &path) {
         cache.clear();
+        blankPages = 0;
         return doc.load(path) == QPdfDocument::Error::None && doc.pageCount() > 0;
     }
 
+    void openBlank() {
+        close();
+        blankPages = 2;
+    }
+
+    void addSpread() { blankPages += 2; }
+    bool isBlank() const { return blankPages > 0; }
+
     void close() {
         cache.clear();
+        blankPages = 0;
         doc.close();
     }
 
-    int count() const { return doc.pageCount(); }
-    QSizeF size(int page) const { return doc.pagePointSize(page); }
+    int count() const { return isBlank() ? blankPages : doc.pageCount(); }
+    QSizeF size(int page) const {
+        return isBlank() ? QSizeF(595, 842) : doc.pagePointSize(page);
+    }
 
     // The page drawn about "width" pixels wide, on white.
     QImage image(int page, int width) {
@@ -62,4 +75,5 @@ public:
 private:
     QPdfDocument doc;
     QHash<int, QImage> cache;
+    int blankPages = 0;
 };

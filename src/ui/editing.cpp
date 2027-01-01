@@ -231,6 +231,9 @@ void Overlay::startResize() {
     toolbar->hide();  // it would cover the snap buttons
     toolPanel->hide();
     resizing = true;
+    if (!hasSheet()) {
+        backgroundShown = true;  // in Default mode you resize the background
+    }
     refresh();
 }
 

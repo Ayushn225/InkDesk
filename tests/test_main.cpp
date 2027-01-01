@@ -1,11 +1,14 @@
 // Drives the window with made-up pen and key events. Run: ctest --test-dir build
 #include "../src/app/hotkeys.h"
+#include "../src/io/board_file.h"
 #include "../src/io/zip.h"
 #include "../src/ui/overlay.h"
 
 #include <QApplication>
 #include <QClipboard>
+#include <QJsonArray>
 #include <QKeyEvent>
+#include <QPdfDocument>
 #include <QPdfWriter>
 #include <QSettings>
 #include <QTemporaryDir>
@@ -72,10 +75,10 @@ struct OverlayTest {
             line({200, 100.0 + i * 12}, {400, 100.0 + i * 12});
         }
         CHECK(o.quickInk.live.size() == 30);
-        CHECK(!o.quickInk.baked.tiles.isEmpty());
+        CHECK(!o.quickInk.old.isEmpty());
         for (int i = 0; i < 40; ++i) key(Qt::Key_Z, Qt::ControlModifier);
         CHECK(o.quickInk.live.isEmpty());
-        CHECK(alpha({300, 100}) > 200);      // baked ink stays
+        CHECK(alpha({300, 100}) > 200);      // locked ink stays
         CHECK(alpha({300, 100 + 34 * 12}) == 0);
         key(Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
         CHECK(o.quickInk.live.size() == 1);
@@ -100,12 +103,12 @@ struct OverlayTest {
         h.add(stroke(31, 600));
         h.undo();
         h.undo();
-        CHECK(h.baked.tiles.isEmpty() && h.live.size() == 30);
+        CHECK(h.old.isEmpty() && h.live.size() == 30);
         CHECK(h.live.first().points.first().position.y() == 10);
         h.redo();
         h.redo();
         for (int i = 32; i <= 90; ++i) h.add(stroke(i, 700));
-        CHECK(h.live.size() == 30);  // baking catches up once the move is old
+        CHECK(h.live.size() == 30);  // locking catches up once the move is old
     }
 
     void shortcuts() {
@@ -119,6 +122,38 @@ struct OverlayTest {
         CHECK(!shortcutsClash("Ctrl+Alt+A", "Ctrl+E"));
         CHECK(shortcutsClash("Ctrl+E", "Ctrl+E"));
         CHECK(shortcutsClash("Ctrl+S", "Ctrl+E"));    // Save already uses it
+    }
+
+    // A stroke must look the same after it leaves the undo list.
+    void oldInkStaysSharp() {
+        o.quickInk = History();
+        o.undoOrder.clear();
+        o.quickView = {1.37, {0.3, 0.7}};  // zoomed, and between two pixels
+        o.tool = Tool::Pen;
+        auto firstStroke = [this] {
+            QImage image(o.size(), QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::transparent);
+            QPainter p(&image);
+            o.paintSurface(p, o.quickInk, o.viewTransform(o.quickView, {}), QRectF(o.rect()));
+            p.end();
+            return image.copy(80, 80, 340, 140);
+        };
+        line({100, 100}, {400, 200});
+        QImage fresh = firstStroke();
+        for (int i = 0; i < 35; ++i) {
+            line({600, 100.0 + i * 12}, {800, 100.0 + i * 12});
+        }
+        CHECK(firstStroke() == fresh);
+        o.zoomBy(1.5, {200, 150});  // moving: the old picture is stretched
+        CHECK(o.settleTimer.isActive());
+        firstStroke();
+        CHECK(o.cache[&o.quickInk].toScreen != o.viewTransform(o.quickView, {}));
+        o.settleTimer.stop();  // stopped: drawn sharply again
+        firstStroke();
+        CHECK(o.cache[&o.quickInk].toScreen == o.viewTransform(o.quickView, {}));
+        o.quickView = {};
+        o.quickInk = History();
+        o.undoOrder.clear();
     }
 
     void toolsAndSelection(const QString &shots) {
@@ -199,6 +234,23 @@ struct OverlayTest {
     }
 
     void toolbarAndPanel(const QString &shots) {
+        // Hovering names every button, including the last ones
+        QLabel *hint = o.findChild<QLabel *>("hint");
+        for (ToolButton b : {ToolButton::Clear, ToolButton::Collapse}) {
+            QPoint at = o.toolbar->buttonRect(b).center();
+            QMouseEvent move(QEvent::MouseMove, at, o.toolbar->mapToGlobal(at),
+                             Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(o.toolbar, &move);
+            CHECK(hint->isVisible());
+            CHECK(hint->text() == (b == ToolButton::Clear ? "Clear all" : "Fold toolbar"));
+        }
+        picture(shots, "hover");
+        QEvent leave(QEvent::Leave);
+        QApplication::sendEvent(o.toolbar, &leave);
+        CHECK(hint->isHidden());
+        // The floating logo is drawn under the toolbar
+        CHECK(o.children().indexOf(o.toolTag) < o.children().indexOf(o.toolbar));
+
         click(o.toolbar, o.toolbar->buttonRect(ToolButton::Eraser).center());
         CHECK(o.tool == Tool::Eraser);
         click(o.toolbar, o.toolbar->buttonRect(ToolButton::Text).center());
@@ -219,6 +271,7 @@ struct OverlayTest {
         o.style = BoardStyle();
         o.panel->load(o.style);
         o.panel->hide();
+        o.backgroundShown = false;
     }
 
     Overlay::Unsaved answer = Overlay::Unsaved::Discard;
@@ -277,14 +330,14 @@ struct OverlayTest {
         // Default mode: Cmd+E shows and hides only the background
         CHECK(backgroundAlpha() < 10);
         key(Qt::Key_E, Qt::ControlModifier);
-        CHECK(o.isVisible() && backgroundAlpha() == 90);
+        CHECK(o.isVisible() && qAbs(backgroundAlpha() - 166) <= 1);
         picture(shots, "background");
         key(Qt::Key_E, Qt::ControlModifier);
         CHECK(o.isVisible() && backgroundAlpha() < 10);
         CHECK(o.toolbar->isVisible() && !o.quickInk.live.isEmpty());
         o.toggleOverlay();
         o.toggleSheet();  // global Cmd+E while everything is hidden
-        CHECK(o.isVisible() && backgroundAlpha() == 90);
+        CHECK(o.isVisible() && qAbs(backgroundAlpha() - 166) <= 1);
         o.toggleSheet();
 
         // Default mode: Save does nothing
@@ -407,15 +460,75 @@ struct OverlayTest {
         o.turnPages(-1);
         o.turnPages(-1);
         CHECK(o.firstPage == 0);
-        QString notes = folder + "/elsewhere.inknotes";
-        CHECK(!QFile::exists(folder + "/book.inknotes"));  // never written by itself
-        CHECK(o.saveTo(notes));
+        QString copy = folder + "/book-notes.pdf";
+        CHECK(!QFile::exists(copy));  // never written by itself
+        CHECK(o.saveTo(copy));
+        QPdfDocument saved;
+        CHECK(saved.load(copy) == QPdfDocument::Error::None && saved.pageCount() == 6);
+        int asked = questions;
         o.endSession();
-        CHECK(o.openPath(notes));  // the notes remember their PDF
-        CHECK(o.mode == Overlay::Mode::Pdf && o.pdfPath == path);
+        CHECK(questions == asked);
+
+        // Notes files from older versions still open.
+        History old;
+        Action mark;
+        mark.points = {{{10, 10}, 1}, {{90, 90}, 1}};
+        old.add(mark);
+        zip::Entries entries;
+        boardfile::putTiles(entries, "pages/0/layers/0/", old.flattened());
+        boardfile::putManifest(entries, {{"pdf", path}, {"pages", QJsonArray{0}},
+                                         {"fingerprint", PdfPages::fingerprint(path)}});
+        CHECK(zip::write(folder + "/older.inknotes", entries));
+        CHECK(o.openPath(folder + "/older.inknotes"));
         CHECK(!o.page(0).baked.tiles.isEmpty());
-        CHECK(o.page(1).baked.tiles.isEmpty());
         o.endSession();
+    }
+
+    void notebook(const QString &folder, const QString &shots) {
+        o.style = BoardStyle();
+        o.style.theme = 1;
+        o.style.opacity = 30;
+        o.chooseMode(Overlay::Mode::Pdf);  // no dialog: blank pages at once
+        CHECK(o.mode == Overlay::Mode::Pdf && o.pdf.isBlank() && o.pdf.count() == 2);
+        o.turnPages(1);
+        CHECK(o.firstPage == 2 && o.pdf.count() == 4);
+        o.setTool(Tool::Pen);
+        o.color = 3;
+        QPointF at = o.pageRect(2).topLeft() + QPointF(60, 60);
+        line(at, at + QPointF(200, 120));
+        CHECK(o.page(2).live.size() == 1);
+        picture(shots, "notebook");
+
+        answer = Overlay::Unsaved::Cancel;
+        o.bar->findChild<QPushButton *>("close")->click();
+        CHECK(o.mode == Overlay::Mode::Pdf);  // Cancel keeps it
+
+        QString path = folder + "/notebook.pdf";
+        CHECK(o.saveTo(path));
+        QPdfDocument saved;
+        CHECK(saved.load(path) == QPdfDocument::Error::None && saved.pageCount() == 4);
+        QImage first = saved.render(0, QSize(595, 842));
+        CHECK(qAlpha(first.pixel(3, 3)) == 255);  // solid, whatever the opacity
+        CHECK(qAbs(qBlue(first.pixel(3, 3)) - themeColor(1).blue()) < 8);
+        if (!shots.isEmpty()) {
+            saved.render(2, QSize(595, 842)).save(shots + "/savedpage.png");
+        }
+        saved.close();
+        o.endSession();
+
+        // Writing on a saved notebook and saving over it
+        CHECK(o.openPath(path));
+        CHECK(!o.pdf.isBlank() && o.pdf.count() == 4);
+        o.setTool(Tool::Pen);
+        at = o.pageRect(0).topLeft() + QPointF(60, 60);
+        line(at, at + QPointF(100, 0));
+        CHECK(o.saveTo(path));
+        CHECK(o.pageInk.empty() || o.page(0).live.isEmpty());
+        CHECK(!o.hasUnsavedInk());
+        key(Qt::Key_Z, Qt::ControlModifier);  // nothing left over to undo
+        o.endSession();
+        CHECK(o.mode == Overlay::Mode::Quick);
+        o.style = BoardStyle();
     }
 };
 
@@ -435,11 +548,13 @@ int main(int argc, char *argv[]) {
     test.undoAndBake();
     test.undoAfterMove();
     test.shortcuts();
+    test.oldInkStaysSharp();
     test.toolsAndSelection(shots);
     test.toolbarAndPanel(shots);
     test.toolsPanelAndModes(folder.path(), shots);
     test.board(folder.path(), shots);
     test.pdfNotes(folder.path(), shots);
+    test.notebook(folder.path(), shots);
 
     QSettings().clear();
     std::printf(failures ? "%d checks failed\n" : "all checks passed\n", failures);

@@ -10,8 +10,8 @@ Built with C++17 and Qt 6.
 - **Quick draw:** temporary ink on a transparent layer over your screen.
 - **Whiteboard:** an endless board with themes, patterns and adjustable opacity,
   saved as `.inkboard`.
-- **PDF notes:** write on a book one or two pages at a time. Your ink is saved in a
-  separate `.inknotes` file and the PDF itself is not changed.
+- **PDF notes:** start a two-page ruled notebook, or write on an existing PDF one or
+  two pages at a time. Save makes an ordinary PDF that any app can read.
 - **Tools:** brush, pen, pencil, highlighter, shapes, number stamps, text, laser
   pointer, fade pen and eraser.
 - Select, move and resize what you drew, paste screenshots, undo and redo.
@@ -71,7 +71,7 @@ The first two can be changed in Settings (Cmd+,).
 ## Status
 
 A learning project, still in progress. Pen tablet pressure and some trackpad
-gestures have not been fully tested yet. PDF notes are being reworked.
+gestures have not been fully tested yet.
 
 ## Credits
 
