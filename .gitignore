@@ -1,0 +1,10 @@
+# Build output
+build/
+
+# macOS and editor files
+.DS_Store
+.vscode/
+
+# Private notes, not for GitHub
+CLAUDE.md
+PLAN.md
